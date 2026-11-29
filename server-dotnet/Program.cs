@@ -1,11 +1,16 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Hosting;
 
 namespace CameraServer;
 
 public class Program
 {
+    public static readonly ConcurrentDictionary<string, byte> PhotoCacheKeys = new();
+
     public static async Task<int> Main(string[] args)
     {
         // 1. Resolve root directory containing photos and web
@@ -52,6 +57,10 @@ public class Program
             {
                 options.SizeLimit = 1024 * 1024 * 1024; // 1 GB size limit
             });
+
+            // Configure Git sync service and background worker (periodically pulls even when browser is closed)
+            builder.Services.AddSingleton(sp => new GitSyncService(rootDir, sp.GetRequiredService<IMemoryCache>()));
+            builder.Services.AddHostedService<GitSyncBackgroundService>();
 
             builder.WebHost.ConfigureKestrel(options =>
             {
@@ -107,6 +116,38 @@ public class Program
 
     private static void ConfigureRoutes(WebApplication app, string photosDir, string webDir, string rootDir)
     {
+        // Git Status API endpoint
+        app.MapGet("/api/git-status", (HttpContext context, GitSyncService gitSync) =>
+        {
+            context.Response.Headers.AccessControlAllowOrigin = "*";
+            context.Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
+
+            int nextPullSeconds = 0;
+            if (gitSync.NextPullTimeUtc.HasValue)
+            {
+                var diff = gitSync.NextPullTimeUtc.Value - DateTime.UtcNow;
+                nextPullSeconds = Math.Max(0, (int)Math.Ceiling(diff.TotalSeconds));
+            }
+
+            return Results.Json(new GitSyncStatusResult(
+                IsPulling: gitSync.IsPulling,
+                NextPullSeconds: nextPullSeconds,
+                IntervalSeconds: (int)gitSync.Interval.TotalSeconds,
+                LastPullTime: gitSync.LastPullTimeUtc,
+                LastResult: gitSync.LastResult
+            ));
+        });
+
+        // Git Pull API endpoint
+        app.MapMethods("/api/git-pull", new[] { "GET", "POST" }, async (HttpContext context, GitSyncService gitSync) =>
+        {
+            context.Response.Headers.AccessControlAllowOrigin = "*";
+            context.Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
+
+            var result = await gitSync.PullAsync(context.RequestAborted, source: "WebAPI");
+            return Results.Json(result, statusCode: result.Success ? 200 : 500);
+        });
+
         // Route API endpoints
         app.MapGet("/api/dates", (HttpContext context, IMemoryCache cache) =>
         {
@@ -274,6 +315,7 @@ public class Program
                 .SetAbsoluteExpiration(TimeSpan.FromSeconds(10))
                 .SetSize(1); // Small size unit for metadata
 
+            PhotoCacheKeys.TryAdd(cacheKey, 0);
             cache.Set(cacheKey, photos, cacheOptions);
 
             return Results.Json(photos);
@@ -389,3 +431,208 @@ public record PhotoItem(
     [property: JsonPropertyName("date")] string Date,
     [property: JsonPropertyName("filename")] string Filename
 );
+
+public record GitPullResult(
+    [property: JsonPropertyName("success")] bool Success,
+    [property: JsonPropertyName("output")] string Output,
+    [property: JsonPropertyName("changed")] bool Changed,
+    [property: JsonPropertyName("filesChanged")] int FilesChanged,
+    [property: JsonPropertyName("inProgress")] bool InProgress,
+    [property: JsonPropertyName("timestamp")] DateTime Timestamp
+);
+
+public record GitSyncStatusResult(
+    [property: JsonPropertyName("isPulling")] bool IsPulling,
+    [property: JsonPropertyName("nextPullSeconds")] int NextPullSeconds,
+    [property: JsonPropertyName("intervalSeconds")] int IntervalSeconds,
+    [property: JsonPropertyName("lastPullTime")] DateTime? LastPullTime,
+    [property: JsonPropertyName("lastResult")] GitPullResult? LastResult
+);
+
+public class GitSyncService
+{
+    private readonly string _rootDir;
+    private readonly IMemoryCache _cache;
+    private readonly SemaphoreSlim _lock = new(1, 1);
+
+    public TimeSpan Interval { get; set; } = TimeSpan.FromMinutes(2);
+    public DateTime? LastPullTimeUtc { get; private set; }
+    public DateTime? NextPullTimeUtc { get; private set; }
+    public GitPullResult? LastResult { get; private set; }
+    public bool IsPulling => _lock.CurrentCount == 0;
+
+    public GitSyncService(string rootDir, IMemoryCache cache)
+    {
+        _rootDir = rootDir;
+        _cache = cache;
+        NextPullTimeUtc = DateTime.UtcNow.AddSeconds(5);
+    }
+
+    public async Task<GitPullResult> PullAsync(CancellationToken cancellationToken = default, string source = "Manual")
+    {
+        if (!await _lock.WaitAsync(0, cancellationToken))
+        {
+            return new GitPullResult(
+                Success: true,
+                Output: "Git pull is already in progress.",
+                Changed: false,
+                FilesChanged: 0,
+                InProgress: true,
+                Timestamp: DateTime.UtcNow
+            );
+        }
+
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "git",
+                Arguments = "pull",
+                WorkingDirectory = _rootDir,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            using var process = new Process { StartInfo = psi };
+            process.Start();
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, cts.Token);
+
+            var outputTask = process.StandardOutput.ReadToEndAsync(linkedCts.Token);
+            var errorTask = process.StandardError.ReadToEndAsync(linkedCts.Token);
+
+            await process.WaitForExitAsync(linkedCts.Token);
+
+            string stdOut = await outputTask;
+            string stdErr = await errorTask;
+
+            bool success = process.ExitCode == 0;
+            string combinedOutput = string.IsNullOrWhiteSpace(stdErr)
+                ? stdOut.Trim()
+                : $"{stdOut.Trim()}\n{stdErr.Trim()}".Trim();
+
+            bool changed = success && !combinedOutput.Contains("Already up to date", StringComparison.OrdinalIgnoreCase);
+            int filesChanged = 0;
+            if (changed)
+            {
+                var match = Regex.Match(combinedOutput, @"(\d+)\s+files?\s+changed");
+                if (match.Success && int.TryParse(match.Groups[1].Value, out int count))
+                {
+                    filesChanged = count;
+                }
+
+                // Invalidate cached dates and photo lists
+                _cache.Remove("api:dates");
+                foreach (var key in Program.PhotoCacheKeys.Keys)
+                {
+                    _cache.Remove(key);
+                }
+                Program.PhotoCacheKeys.Clear();
+            }
+
+            LastPullTimeUtc = DateTime.UtcNow;
+            NextPullTimeUtc = DateTime.UtcNow.Add(Interval);
+
+            var result = new GitPullResult(
+                Success: success,
+                Output: combinedOutput,
+                Changed: changed,
+                FilesChanged: filesChanged,
+                InProgress: false,
+                Timestamp: LastPullTimeUtc.Value
+            );
+            LastResult = result;
+
+            Console.ForegroundColor = changed ? ConsoleColor.Cyan : (success ? ConsoleColor.DarkGray : ConsoleColor.Red);
+            string firstLine = combinedOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+            Console.WriteLine($"[Git Pull ({source})] ExitCode: {process.ExitCode}, Changed: {changed}, Files: {filesChanged}, Result: {firstLine}");
+            Console.ResetColor();
+
+            return result;
+        }
+        catch (Exception ex)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"[Git Pull Error ({source})] {ex.Message}");
+            Console.ResetColor();
+
+            NextPullTimeUtc = DateTime.UtcNow.Add(Interval);
+
+            var errResult = new GitPullResult(
+                Success: false,
+                Output: ex.Message,
+                Changed: false,
+                FilesChanged: 0,
+                InProgress: false,
+                Timestamp: DateTime.UtcNow
+            );
+            LastResult = errResult;
+            return errResult;
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+}
+
+public class GitSyncBackgroundService : BackgroundService
+{
+    private readonly GitSyncService _gitSyncService;
+
+    public GitSyncBackgroundService(GitSyncService gitSyncService)
+    {
+        _gitSyncService = gitSyncService;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        Console.ForegroundColor = ConsoleColor.DarkGray;
+        Console.WriteLine($"[Git BackgroundService] Started. Periodic auto-pull every {_gitSyncService.Interval.TotalSeconds:F0}s.");
+        Console.ResetColor();
+
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                var nextPull = _gitSyncService.NextPullTimeUtc ?? DateTime.UtcNow.Add(_gitSyncService.Interval);
+                var delay = nextPull - DateTime.UtcNow;
+                if (delay > TimeSpan.Zero)
+                {
+                    await Task.Delay(delay, stoppingToken);
+                }
+
+                if (!stoppingToken.IsCancellationRequested)
+                {
+                    await _gitSyncService.PullAsync(stoppingToken, source: "BackgroundService");
+                }
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.WriteLine($"[Git BackgroundService Exception] {ex.Message}");
+                Console.ResetColor();
+
+                try
+                {
+                    await Task.Delay(_gitSyncService.Interval, stoppingToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        }
+
+        Console.ForegroundColor = ConsoleColor.DarkGray;
+        Console.WriteLine("[Git BackgroundService] Stopped.");
+        Console.ResetColor();
+    }
+}

@@ -11,6 +11,218 @@ const preloadCache = new Map();
 let preloadQueue = [];
 let isPreloadingBackground = false;
 
+// Git Sync & Auto-Pull State
+const GIT_PULL_INTERVAL_SECONDS = 120; // 2 minutes
+let pullCountdownSeconds = GIT_PULL_INTERVAL_SECONDS;
+let pullTargetTimestamp = Date.now() + GIT_PULL_INTERVAL_SECONDS * 1000;
+let countdownTimerId = null;
+let isPullingGit = false;
+let syncToastTimeoutId = null;
+let syncBadgeResetTimeoutId = null;
+
+// Timezone State
+let useUtc = false; // Default: use browser's timezone as requested
+let browserTzInfo = null;
+
+// Timezone and Timestamp Handling
+function initTimezone() {
+    browserTzInfo = getBrowserTimezoneInfo();
+    const stored = localStorage.getItem('iarcamera_use_utc');
+    if (stored === 'true') {
+        useUtc = true;
+    } else {
+        useUtc = false;
+    }
+    updateTimezoneUI();
+}
+
+function getBrowserTimezoneInfo() {
+    let iana = '';
+    let shortName = '';
+
+    try {
+        iana = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+    } catch (e) {}
+
+    try {
+        const parts = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(new Date());
+        shortName = parts.find(p => p.type === 'timeZoneName')?.value || '';
+    } catch (e) {}
+
+    const offsetMin = -new Date().getTimezoneOffset();
+    const sign = offsetMin >= 0 ? '+' : '-';
+    const absMin = Math.abs(offsetMin);
+    const offsetHours = Math.floor(absMin / 60);
+    const offsetRemMins = absMin % 60;
+    const offsetStr = offsetRemMins === 0
+        ? `UTC${sign}${offsetHours}`
+        : `UTC${sign}${offsetHours}:${String(offsetRemMins).padStart(2, '0')}`;
+
+    if (!shortName) {
+        shortName = offsetStr;
+    }
+
+    const description = iana ? `${iana} (${shortName})` : shortName;
+
+    return {
+        iana,
+        short: shortName,
+        offsetStr,
+        description
+    };
+}
+
+function getPhotoTzAbbr(d) {
+    if (!d) return browserTzInfo?.short || 'Local';
+    try {
+        const parts = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(d);
+        const tz = parts.find(p => p.type === 'timeZoneName')?.value;
+        if (tz) return tz;
+    } catch (e) {}
+
+    const offsetMin = -d.getTimezoneOffset();
+    const sign = offsetMin >= 0 ? '+' : '-';
+    const absMin = Math.abs(offsetMin);
+    const offsetHours = Math.floor(absMin / 60);
+    const offsetRemMins = absMin % 60;
+    return offsetRemMins === 0
+        ? `UTC${sign}${offsetHours}`
+        : `UTC${sign}${offsetHours}:${String(offsetRemMins).padStart(2, '0')}`;
+}
+
+function getPhotoDate(photo) {
+    if (!photo) return null;
+    if (photo._utcDate) return photo._utcDate;
+
+    // Parse from filename: YYYY-MM-DD_HH-mm-ss
+    if (photo.filename) {
+        const m = photo.filename.match(/^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})/);
+        if (m) {
+            const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
+            if (!isNaN(d.getTime())) {
+                photo._utcDate = d;
+                return d;
+            }
+        }
+    }
+
+    // Parse from time string: YYYY-MM-DD HH:mm:ss
+    if (photo.time) {
+        const m = photo.time.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/);
+        if (m) {
+            const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
+            if (!isNaN(d.getTime())) {
+                photo._utcDate = d;
+                return d;
+            }
+        }
+    }
+
+    return null;
+}
+
+function enrichPhotos(photoList) {
+    if (!browserTzInfo) browserTzInfo = getBrowserTimezoneInfo();
+
+    for (const photo of photoList) {
+        const d = getPhotoDate(photo);
+        if (!d) {
+            const parts = (photo.time || '').split(' ');
+            photo.displayTime = parts[1] || '--:--:--';
+            photo.displayTimeShort = photo.displayTime.substring(0, 5);
+            photo.displayDate = parts[0] || photo.date || '----------';
+            photo.displayDateHeader = photo.date || '';
+            photo.displayTzAbbr = useUtc ? 'UTC' : browserTzInfo.short;
+            continue;
+        }
+
+        if (useUtc) {
+            const uH = String(d.getUTCHours()).padStart(2, '0');
+            const uM = String(d.getUTCMinutes()).padStart(2, '0');
+            const uS = String(d.getUTCSeconds()).padStart(2, '0');
+            photo.displayTime = `${uH}:${uM}:${uS}`;
+            photo.displayTimeShort = `${uH}:${uM}`;
+
+            const uYear = d.getUTCFullYear();
+            const uMonth = String(d.getUTCMonth() + 1).padStart(2, '0');
+            const uDay = String(d.getUTCDate()).padStart(2, '0');
+            photo.displayDate = `${uYear}-${uMonth}-${uDay}`;
+
+            try {
+                photo.displayDateHeader = d.toLocaleDateString('en-US', {
+                    weekday: 'long',
+                    year: 'numeric',
+                    month: 'long',
+                    day: 'numeric',
+                    timeZone: 'UTC'
+                });
+            } catch (e) {
+                photo.displayDateHeader = photo.displayDate;
+            }
+
+            photo.displayTzAbbr = 'UTC';
+        } else {
+            const lH = String(d.getHours()).padStart(2, '0');
+            const lM = String(d.getMinutes()).padStart(2, '0');
+            const lS = String(d.getSeconds()).padStart(2, '0');
+            photo.displayTime = `${lH}:${lM}:${lS}`;
+            photo.displayTimeShort = `${lH}:${lM}`;
+
+            const lYear = d.getFullYear();
+            const lMonth = String(d.getMonth() + 1).padStart(2, '0');
+            const lDay = String(d.getDate()).padStart(2, '0');
+            photo.displayDate = `${lYear}-${lMonth}-${lDay}`;
+
+            try {
+                photo.displayDateHeader = d.toLocaleDateString('en-US', {
+                    weekday: 'long',
+                    year: 'numeric',
+                    month: 'long',
+                    day: 'numeric'
+                });
+            } catch (e) {
+                photo.displayDateHeader = photo.displayDate;
+            }
+
+            photo.displayTzAbbr = getPhotoTzAbbr(d);
+        }
+    }
+}
+
+function updateTimezoneUI() {
+    if (!browserTzInfo) browserTzInfo = getBrowserTimezoneInfo();
+
+    const tzBadgeVal = document.getElementById('txt-tz-val');
+    const tzBadge = document.getElementById('badge-tz');
+
+    if (useUtc) {
+        if (tzBadgeVal) tzBadgeVal.textContent = 'UTC';
+        if (tzBadge) tzBadge.title = 'Active: UTC. Click or press T to switch to Browser Timezone.';
+    } else {
+        if (tzBadgeVal) tzBadgeVal.textContent = browserTzInfo.short;
+        if (tzBadge) tzBadge.title = `Active: Browser Timezone (${browserTzInfo.description}). Click or press T to switch to UTC.`;
+    }
+
+    const hudTz = document.getElementById('txt-hud-tz');
+    if (hudTz) {
+        hudTz.title = useUtc ? 'Active: UTC. Click to toggle.' : `Active: Browser Timezone (${browserTzInfo.description}). Click to toggle.`;
+    }
+}
+
+function toggleTimezone() {
+    useUtc = !useUtc;
+    localStorage.setItem('iarcamera_use_utc', useUtc ? 'true' : 'false');
+
+    if (photos.length > 0) {
+        enrichPhotos(photos);
+        updateFrame(currentIndex);
+        buildTimelineTicks();
+    }
+
+    updateTimezoneUI();
+    showSyncToast(`Timezone switched to ${useUtc ? 'UTC' : 'Browser (' + browserTzInfo.description + ')'}`, 'info');
+}
+
 // Zoom and Pan State
 let scale = 1;
 let panX = 0;
@@ -39,8 +251,10 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 async function init() {
+    initTimezone();
     setupControls();
     setupZoomPan();
+    setupGitSync();
     
     // Fetch dates first
     await fetchDates();
@@ -52,6 +266,8 @@ async function init() {
         document.getElementById('txt-current-date').textContent = "No camera photos found";
         document.getElementById('txt-hud-time').textContent = "--:--:--";
         document.getElementById('txt-hud-date').textContent = "----------";
+        const hudTz = document.getElementById('txt-hud-tz');
+        if (hudTz) hudTz.textContent = '';
     }
 }
 
@@ -85,6 +301,7 @@ async function fetchPhotos(params = {}) {
     try {
         const response = await fetch(url);
         photos = await response.json();
+        enrichPhotos(photos);
         
         // Update timeline range
         slider.min = 0;
@@ -105,6 +322,8 @@ async function fetchPhotos(params = {}) {
             document.getElementById('txt-current-date').textContent = "No photos selected";
             document.getElementById('txt-hud-time').textContent = "--:--:--";
             document.getElementById('txt-hud-date').textContent = "----------";
+            const hudTz = document.getElementById('txt-hud-tz');
+            if (hudTz) hudTz.textContent = '';
             document.getElementById('txt-current-filename').textContent = "";
             document.getElementById('txt-frame-index').textContent = "0 / 0";
             document.getElementById('img-active').removeAttribute('src');
@@ -245,10 +464,14 @@ function updateFrame(index) {
     const photo = photos[currentIndex];
     
     // Update labels
-    const timeParts = photo.time.split(' ');
-    document.getElementById('txt-hud-time').textContent = timeParts[1] || '--:--:--';
-    document.getElementById('txt-hud-date').textContent = timeParts[0] || photo.date;
-    document.getElementById('txt-current-date').textContent = formatDateHeader(photo.date);
+    document.getElementById('txt-hud-time').textContent = photo.displayTime || (photo.time ? photo.time.split(' ')[1] : '--:--:--');
+    document.getElementById('txt-hud-date').textContent = photo.displayDate || (photo.time ? photo.time.split(' ')[0] : photo.date);
+    const hudTz = document.getElementById('txt-hud-tz');
+    if (hudTz) {
+        hudTz.textContent = photo.displayTzAbbr || '';
+        hudTz.title = useUtc ? 'Active: UTC. Click to toggle.' : `Active: Browser Timezone (${browserTzInfo?.description || 'Local'}). Click to toggle.`;
+    }
+    document.getElementById('txt-current-date').textContent = photo.displayDateHeader || formatDateHeader(photo.displayDate || photo.date);
     document.getElementById('txt-current-filename').textContent = photo.filename;
     document.getElementById('txt-frame-index').textContent = `${currentIndex + 1} / ${photos.length}`;
     
@@ -446,13 +669,14 @@ function buildTimelineTicks() {
     // Find all day breaks first
     for (let i = 0; i < photos.length; i++) {
         const photo = photos[i];
-        if (photo.date !== lastDate) {
+        const dateKey = photo.displayDate || photo.date;
+        if (dateKey !== lastDate) {
             dayBreaks.push({
                 index: i,
-                date: photo.date,
-                month: photo.date.substring(0, 7)
+                date: dateKey,
+                month: dateKey.substring(0, 7)
             });
-            lastDate = photo.date;
+            lastDate = dateKey;
         }
     }
     
@@ -532,8 +756,7 @@ function buildTimelineTicks() {
                 const label = document.createElement('div');
                 label.className = 'tick-label';
                 label.style.left = `${pct}%`;
-                const timeParts = photo.time.split(' ');
-                label.textContent = timeParts[1] ? timeParts[1].substring(0, 5) : '';
+                label.textContent = photo.displayTimeShort || (photo.time ? photo.time.split(' ')[1].substring(0, 5) : '');
                 ticksContainer.appendChild(label);
             }
         }
@@ -741,6 +964,23 @@ function setupControls() {
     document.getElementById('btn-loop').addEventListener('click', toggleLoop);
     document.getElementById('btn-reset-zoom').addEventListener('click', resetZoom);
 
+    // Timezone Toggle Badges
+    const badgeTz = document.getElementById('badge-tz');
+    if (badgeTz) {
+        badgeTz.addEventListener('click', toggleTimezone);
+        badgeTz.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                toggleTimezone();
+            }
+        });
+    }
+
+    const hudTz = document.getElementById('txt-hud-tz');
+    if (hudTz) {
+        hudTz.addEventListener('click', toggleTimezone);
+    }
+
     // Speed Selector
     document.getElementById('select-speed').addEventListener('change', (e) => {
         playbackSpeed = parseInt(e.target.value);
@@ -775,8 +1015,9 @@ function setupControls() {
             tooltip.classList.remove('hidden');
             tooltip.style.left = `${offsetX}px`;
             
-            const timeStr = photo.time.split(' ')[1] || '';
-            tooltip.textContent = `${photo.date} ${timeStr.substring(0, 5)}`;
+            const dateStr = photo.displayDate || photo.date;
+            const timeStr = photo.displayTimeShort || (photo.time ? photo.time.split(' ')[1].substring(0, 5) : '');
+            tooltip.textContent = `${dateStr} ${timeStr}`;
         }
     });
 
@@ -887,10 +1128,310 @@ function setupControls() {
                 pause();
                 updateFrame(photos.length - 1);
                 break;
+            case 'p':
+            case 'P':
+            case 'u':
+            case 'U':
+                e.preventDefault();
+                triggerGitPull('hotkey');
+                break;
+            case 't':
+            case 'T':
+                e.preventDefault();
+                toggleTimezone();
+                break;
             case '?':
                 e.preventDefault();
                 toggleHelpModal();
                 break;
         }
     });
+}
+
+// Git Sync System (.NET BackgroundService + UI Sync)
+let lastKnownPullTimestamp = null;
+
+function setupGitSync() {
+    const btnSync = document.getElementById('btn-sync-now');
+    if (btnSync) {
+        btnSync.addEventListener('click', (e) => {
+            e.preventDefault();
+            triggerGitPull('button');
+        });
+    }
+
+    // Tab visibility change listener: sync immediately with server background service when returning to tab
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+            syncWithServerGitStatus();
+        }
+    });
+
+    // Initial sync with server's BackgroundService
+    syncWithServerGitStatus();
+
+    // Start 1-second countdown timer
+    resetCountdown();
+    if (countdownTimerId) clearInterval(countdownTimerId);
+    countdownTimerId = setInterval(updateCountdownTick, 1000);
+}
+
+async function syncWithServerGitStatus() {
+    try {
+        const response = await fetch('/api/git-status');
+        if (!response.ok) return;
+        const status = await response.json();
+
+        if (typeof status.nextPullSeconds === 'number') {
+            pullCountdownSeconds = status.nextPullSeconds;
+            pullTargetTimestamp = Date.now() + status.nextPullSeconds * 1000;
+            renderCountdown(pullCountdownSeconds);
+        }
+
+        if (status.isPulling) {
+            setSyncUIState('pulling');
+        }
+
+        // Check if server's BackgroundService pulled new photos while browser was closed or tab was hidden
+        if (status.lastPullTime) {
+            if (lastKnownPullTimestamp && lastKnownPullTimestamp !== status.lastPullTime) {
+                if (status.lastResult && status.lastResult.changed) {
+                    const count = status.lastResult.filesChanged || 0;
+                    showSyncToast(`Background service pulled ${count > 0 ? count + ' new files' : 'new photos'}`, 'success');
+                    setSyncUIState('success', count > 0 ? `+${count}` : 'Updated');
+                    await fetchDates();
+                    await refreshCurrentPhotos();
+                }
+            }
+            lastKnownPullTimestamp = status.lastPullTime;
+        }
+    } catch (e) {
+        // Fallback silently if offline or server warming up
+    }
+}
+
+function updateCountdownTick() {
+    if (isPullingGit) return;
+
+    const remainingMs = pullTargetTimestamp - Date.now();
+    const remainingSec = Math.max(0, Math.ceil(remainingMs / 1000));
+    pullCountdownSeconds = remainingSec;
+    renderCountdown(remainingSec);
+
+    if (remainingSec <= 0) {
+        triggerGitPull('timer');
+    }
+}
+
+function renderCountdown(seconds) {
+    const el = document.getElementById('txt-sync-countdown');
+    if (!el) return;
+    const m = Math.floor(seconds / 60);
+    const s = seconds % 60;
+    el.textContent = `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+function resetCountdown() {
+    pullTargetTimestamp = Date.now() + GIT_PULL_INTERVAL_SECONDS * 1000;
+    pullCountdownSeconds = GIT_PULL_INTERVAL_SECONDS;
+    renderCountdown(pullCountdownSeconds);
+}
+
+async function triggerGitPull(source = 'button') {
+    if (isPullingGit) return;
+    isPullingGit = true;
+
+    setSyncUIState('pulling');
+
+    try {
+        const response = await fetch('/api/git-pull', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' }
+        });
+        const result = await response.json();
+
+        if (result.inProgress) {
+            // BackgroundService is currently pulling, wait and poll status
+            setTimeout(syncWithServerGitStatus, 2000);
+            return;
+        }
+
+        if (result.timestamp) {
+            lastKnownPullTimestamp = result.timestamp;
+        }
+
+        if (result.success) {
+            if (result.changed) {
+                const count = result.filesChanged || 0;
+                const msg = count > 0 
+                    ? `Pulled ${count} new file${count === 1 ? '' : 's'}` 
+                    : 'Downloaded latest images';
+                showSyncToast(msg, 'success');
+                setSyncUIState('success', count > 0 ? `+${count}` : 'Updated');
+
+                // Refresh dates list
+                await fetchDates();
+
+                // Check active preset and update selectedDates if needed
+                const activePreset = document.querySelector('.preset-btn.active');
+                if (activePreset) {
+                    const presetVal = activePreset.getAttribute('data-preset');
+                    if (presetVal === 'all') {
+                        selectedDates.clear();
+                        dates.forEach(d => selectedDates.add(d.date));
+                    } else {
+                        const num = parseInt(presetVal);
+                        if (!isNaN(num)) {
+                            selectedDates.clear();
+                            dates.slice(0, num).forEach(d => selectedDates.add(d.date));
+                        }
+                    }
+                    renderDatesList();
+                }
+
+                // Refresh photos smoothly without losing user position
+                await refreshCurrentPhotos();
+            } else {
+                setSyncUIState('up-to-date', 'Up to date');
+                if (source !== 'timer') {
+                    showSyncToast('Already up to date', 'info');
+                }
+            }
+        } else {
+            showSyncToast(`Git pull: ${result.output || 'Failed'}`, 'error');
+            setSyncUIState('error', 'Failed');
+        }
+    } catch (err) {
+        console.error("Git pull error:", err);
+        showSyncToast("Git pull network error", 'error');
+        setSyncUIState('error', 'Error');
+    } finally {
+        isPullingGit = false;
+        resetCountdown();
+        syncWithServerGitStatus();
+    }
+}
+
+function setSyncUIState(state, labelText) {
+    const badge = document.getElementById('badge-sync');
+    const btn = document.getElementById('btn-sync-now');
+    const btnLabel = document.getElementById('sync-btn-label');
+    const icon = document.getElementById('sync-icon');
+    const countdownVal = document.getElementById('txt-sync-countdown');
+    const countdownLabel = document.querySelector('.sync-countdown-label');
+
+    if (!badge || !btn || !btnLabel) return;
+
+    if (syncBadgeResetTimeoutId) {
+        clearTimeout(syncBadgeResetTimeoutId);
+        syncBadgeResetTimeoutId = null;
+    }
+
+    if (state === 'pulling') {
+        badge.classList.remove('success-flash', 'error-flash');
+        badge.classList.add('pulling');
+        btn.disabled = true;
+        if (icon) icon.classList.add('spinning');
+        btnLabel.textContent = 'Pulling...';
+        if (countdownVal) {
+            countdownVal.textContent = '...';
+            countdownVal.classList.add('pulse');
+        }
+        if (countdownLabel) countdownLabel.textContent = 'Syncing:';
+    } else if (state === 'success') {
+        badge.classList.remove('pulling', 'error-flash');
+        badge.classList.add('success-flash');
+        btn.disabled = false;
+        if (icon) icon.classList.remove('spinning');
+        btnLabel.textContent = labelText || 'Updated!';
+        if (countdownVal) countdownVal.classList.remove('pulse');
+        if (countdownLabel) countdownLabel.textContent = 'Next pull:';
+
+        syncBadgeResetTimeoutId = setTimeout(() => {
+            badge.classList.remove('success-flash');
+            btnLabel.textContent = 'Pull Now';
+        }, 3500);
+    } else if (state === 'up-to-date') {
+        badge.classList.remove('pulling', 'error-flash', 'success-flash');
+        btn.disabled = false;
+        if (icon) icon.classList.remove('spinning');
+        btnLabel.textContent = 'Up to date';
+        if (countdownVal) countdownVal.classList.remove('pulse');
+        if (countdownLabel) countdownLabel.textContent = 'Next pull:';
+
+        syncBadgeResetTimeoutId = setTimeout(() => {
+            btnLabel.textContent = 'Pull Now';
+        }, 2500);
+    } else if (state === 'error') {
+        badge.classList.remove('pulling', 'success-flash');
+        badge.classList.add('error-flash');
+        btn.disabled = false;
+        if (icon) icon.classList.remove('spinning');
+        btnLabel.textContent = labelText || 'Failed';
+        if (countdownVal) countdownVal.classList.remove('pulse');
+        if (countdownLabel) countdownLabel.textContent = 'Next pull:';
+
+        syncBadgeResetTimeoutId = setTimeout(() => {
+            badge.classList.remove('error-flash');
+            btnLabel.textContent = 'Pull Now';
+        }, 3500);
+    }
+}
+
+function showSyncToast(msg, type = 'info') {
+    const toast = document.getElementById('sync-toast');
+    if (!toast) return;
+
+    if (syncToastTimeoutId) {
+        clearTimeout(syncToastTimeoutId);
+        syncToastTimeoutId = null;
+    }
+
+    toast.className = `sync-toast toast-${type}`;
+    toast.textContent = msg;
+
+    syncToastTimeoutId = setTimeout(() => {
+        toast.classList.add('hidden');
+    }, 3500);
+}
+
+async function refreshCurrentPhotos() {
+    if (selectedDates.size === 0) return;
+
+    const prevCount = photos.length;
+    const wasAtEnd = prevCount > 0 && currentIndex >= prevCount - 1;
+    const currentPhotoPath = photos[currentIndex]?.path;
+
+    const queryParts = [];
+    queryParts.push(`dates=${encodeURIComponent(Array.from(selectedDates).join(','))}`);
+    const url = '/api/photos?' + queryParts.join('&');
+
+    try {
+        const response = await fetch(url);
+        const newPhotos = await response.json();
+        
+        photos = newPhotos;
+        enrichPhotos(photos);
+        slider.min = 0;
+        slider.max = Math.max(0, photos.length - 1);
+
+        if (photos.length > 0) {
+            if (wasAtEnd) {
+                currentIndex = photos.length - 1;
+                updateFrame(currentIndex);
+            } else if (currentPhotoPath) {
+                const newIdx = photos.findIndex(p => p.path === currentPhotoPath);
+                if (newIdx !== -1) {
+                    currentIndex = newIdx;
+                } else if (currentIndex >= photos.length) {
+                    currentIndex = photos.length - 1;
+                }
+                updateFrame(currentIndex);
+            }
+            buildTimelineTicks();
+            startBackgroundPreload();
+        }
+    } catch (e) {
+        console.error("Failed to refresh photos after git pull", e);
+    }
 }
