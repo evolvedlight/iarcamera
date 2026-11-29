@@ -63,9 +63,27 @@
                     <span id="txt-current-filename" class="filename-badge">filename.jpg</span>
                 </div>
                 <div class="viewer-stats">
+                    <!-- Git Sync & Auto-Pull Countdown Badge -->
+                    <div id="badge-sync" class="stat-badge sync-badge" title=".NET BackgroundService auto-pulls every 2 minutes (even when browser is closed). Click or press P / U to pull now.">
+                        <button id="btn-sync-now" class="sync-now-btn" title="Pull latest photos now (Hotkey: P or U)">
+                            <svg id="sync-icon" class="sync-icon" viewBox="0 0 24 24" width="14" height="14">
+                                <path fill="currentColor" d="M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>
+                            </svg>
+                            <span id="sync-btn-label">Pull Now</span>
+                            <kbd class="hotkey-pill">P</kbd>
+                        </button>
+                        <div class="sync-countdown-wrap">
+                            <span class="sync-countdown-label">Next pull:</span>
+                            <span id="txt-sync-countdown" class="sync-countdown-val">2:00</span>
+                        </div>
+                    </div>
                     <div class="stat-badge">
                         <span class="stat-label">Frame:</span>
                         <span id="txt-frame-index" class="stat-val">0 / 0</span>
+                    </div>
+                    <div id="badge-tz" class="stat-badge tz-badge" role="button" tabindex="0" title="Click or press T to toggle between Browser Timezone and UTC">
+                        <span class="stat-label">TZ:</span>
+                        <span id="txt-tz-val" class="stat-val">Local</span>
                     </div>
                     <div id="badge-zoom" class="stat-badge zoom-badge hidden">
                         <span class="stat-label">Zoom:</span>
@@ -101,7 +119,10 @@
                     <!-- Glass HUD Overlay -->
                     <div class="glass-hud">
                         <div class="hud-time" id="txt-hud-time">--:--:--</div>
-                        <div class="hud-date" id="txt-hud-date">----------</div>
+                        <div class="hud-date-row">
+                            <span class="hud-date" id="txt-hud-date">----------</span>
+                            <span class="hud-tz" id="txt-hud-tz" title="Click or press T to toggle timezone"></span>
+                        </div>
                     </div>
                     
                     <!-- Drag & Zoom Hint -->
@@ -187,6 +208,9 @@
                     </div>
                 </div>
             </section>
+
+            <!-- Floating Sync Notification Toast -->
+            <div id="sync-toast" class="sync-toast hidden" aria-live="polite"></div>
         </main>
     </div>
 
@@ -251,6 +275,14 @@
                         <tr>
                             <td><kbd>End</kbd></td>
                             <td>Jump to Last Frame</td>
+                        </tr>
+                        <tr>
+                            <td><kbd>P</kbd> or <kbd>U</kbd></td>
+                            <td>Git Pull / Fetch New Photos</td>
+                        </tr>
+                        <tr>
+                            <td><kbd>T</kbd></td>
+                            <td>Toggle Browser Timezone / UTC</td>
                         </tr>
                         <tr>
                             <td><kbd>?</kbd></td>
